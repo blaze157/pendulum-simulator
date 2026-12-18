@@ -17,13 +17,15 @@ input[type=range]{width:110px;accent-color:#2f6fb3;cursor:pointer}
 label{font-size:13px;color:#9fb0c6;display:flex;align-items:center;gap:5px}
 #status{margin-left:auto;font-size:12px;color:#8fa1b8;max-width:44vw;text-align:right}
 #sep{width:1px;height:22px;background:#344052;margin:0 4px}
+@media (max-width:900px){#toolbar{padding:6px 8px;gap:8px}button{padding:10px 14px;font-size:14px}#status{margin-left:0;order:10;flex-basis:100%;max-width:none;text-align:left}}
 </style>
 </head>
 <body>
 <div id="toolbar">
-  <button id="demoBtn" title="Three pendulums with lengths 1 : 2 : 4 — periods scale as √L">Demo 1:2:4</button>
+  <button id="demoBtn" title="Three pendulums with lengths 1 · 2 · 4 — periods scale as √L">Demo 1·2·4</button>
   <button id="pauseBtn" title="Pause / resume (Space)">Pause</button>
-  <button id="clearBtn" title="Remove all pendulums">Clear</button>
+  <button id="clearBtn" title="Remove all pendulums (C — asks to confirm)">Clear</button>
+  <button id="resetBtn" title="Reset pan & zoom (R)">Reset view</button>
   <div id="sep"></div>
   <label title="Gravitational acceleration g">Gravity <input id="gravInput" type="range" min="1" max="25" step="0.1" value="9.8"><span class="rangeVal" id="gravVal"></span></label>
   <label title="Viscous damping on angular velocity (1/s)">Damping <input id="dampInput" type="range" min="0" max="0.5" step="0.01" value="0"><span class="rangeVal" id="dampVal"></span></label>
@@ -47,10 +49,15 @@ let running=true;
 let W=0,H=0,DPR=1;
 let viewScale=1,viewOX=0,viewOY=0;
 let hoverIdx=-1;
-let dragState=null;              // {kind:'bob'|'pivot', i, shift}
+let dragState=null;              // {kind:'bob'|'pivot'|'pan', i, shift}
+const activePointers=new Map();  // pointerId → {x,y} (multi-touch)
+let gesture=null;                // two-finger pan+pinch: {d0,cx,cy,ox0,oy0,s0}
+let lastTap={i:-1,t:0};          // touch double-tap-to-remove
+let pendingTapAdd=null;          // touch tap-on-empty adds on release
 const TRACE_MS=2500;
-const HINT='Drag a bob to set its angle, release to swing (it freezes while held; hold Shift while dragging to change its length). Click empty space to add a pendulum (starts at the minimum length) — its length follows your cursor until you release. Drag a pivot to move it. Middle-drag pans the view. Right-click a bob to remove it. Scroll to zoom. Space pauses.';
-statusEl.textContent=HINT;
+const HINT='Drag a bob to set its angle (hold Shift to change its length) · click or tap empty space to add one · drag a pivot to move it · middle-drag or two-finger drag pans · scroll or pinch zooms · right-click, or double-tap on touch, removes a bob · R or Reset restores the view · Space pauses · C clears · D loads the demo';
+statusEl.textContent=HINT;statusEl.title='θ = angle from vertical · ω = angular velocity · T = period in seconds';
+function updateZoomStatus(){statusEl.textContent=HINT+(viewScale!==1?'  ·  zoom '+Math.round(viewScale*100)+'%':'');}
 
 // ---------- controls ----------
 function bindSlider(id,valId,fmt,apply){
@@ -64,7 +71,15 @@ bindSlider('speedInput','speedVal',v=>'×'+v.toFixed(1),v=>{timeScale=v;});
 const pauseBtn=document.getElementById('pauseBtn');
 function setRunning(r){running=r;pauseBtn.textContent=r?'Pause':'Resume';pauseBtn.classList.toggle('active',!r);}
 pauseBtn.addEventListener('click',()=>setRunning(!running));
-document.getElementById('clearBtn').addEventListener('click',()=>{pendulums=[];hoverIdx=-1;dragState=null;});
+const clearBtn=document.getElementById('clearBtn');
+let clearTimer=null;
+function disarmClear(){if(clearTimer){clearTimeout(clearTimer);clearTimer=null;}delete clearBtn.dataset.armed;clearBtn.textContent='Clear';clearBtn.classList.remove('active');}
+clearBtn.addEventListener('click',()=>{
+  if(clearBtn.dataset.armed){pendulums=[];hoverIdx=-1;dragState=null;disarmClear();return;}
+  clearBtn.dataset.armed='1';clearBtn.textContent='Sure?';clearBtn.classList.add('active');
+  clearTimer=setTimeout(disarmClear,2500);
+});
+document.getElementById('resetBtn').addEventListener('click',resetView);
 document.getElementById('demoBtn').addEventListener('click',demo);
 
 // ---------- setup ----------
@@ -129,27 +144,59 @@ function nearestPivot(x,y,r){r/=viewScale;let best=-1,bd=r*r;pendulums.forEach((
 
 canvas.addEventListener('pointerdown',e=>{
   if(e.button===2)return; // right button handled by contextmenu
+  activePointers.set(e.pointerId,{x:e.clientX,y:e.clientY});
+  if(activePointers.size===2){ // two-finger gesture: pan + pinch (cancels any single-pointer drag)
+    endDrag();pendingTapAdd=null;
+    const pts=[...activePointers.values()];
+    gesture={d0:Math.max(1,Math.hypot(pts[0].x-pts[1].x,pts[0].y-pts[1].y)),cx:(pts[0].x+pts[1].x)/2,cy:(pts[0].y+pts[1].y)/2,ox0:viewOX,oy0:viewOY,s0:viewScale};
+    syncGrab();
+    return;
+  }
   const w=toWorld(e.clientX,e.clientY);
   try{canvas.setPointerCapture(e.pointerId);}catch(_){}
   if(e.button===1){ // middle button: pan the view
     e.preventDefault();
     dragState={kind:'pan',sx:e.clientX,sy:e.clientY,ox:viewOX,oy:viewOY};
-    canvas.classList.add('grabbing');
+    syncGrab();
     return;
   }
-  const bi=nearestBob(w.x,w.y,18);
-  const pi=bi<0?nearestPivot(w.x,w.y,16):-1;
-  if(bi>=0){dragState={kind:'bob',i:bi,shift:e.shiftKey};pendulums[bi].omega=0;canvas.classList.add('grabbing');}
-  else if(pi>=0){dragState={kind:'pivot',i:pi};canvas.classList.add('grabbing');}
+  const hitR=e.pointerType==='touch'?30:18;
+  const bi=nearestBob(w.x,w.y,hitR);
+  const pi=bi<0?nearestPivot(w.x,w.y,hitR-2):-1;
+  if(bi>=0){
+    if(e.pointerType==='touch'){ // double-tap a bob to remove it (touch equivalent of right-click)
+      const now=performance.now();
+      if(lastTap.i===bi&&now-lastTap.t<400){pendulums.splice(bi,1);hoverIdx=-1;lastTap={i:-1,t:0};activePointers.delete(e.pointerId);return;}
+      lastTap={i:bi,t:now};
+    }
+    dragState={kind:'bob',i:bi,shift:e.shiftKey};pendulums[bi].omega=0;syncGrab();
+  }
+  else if(pi>=0){dragState={kind:'pivot',i:pi};syncGrab();}
   else{
-    // empty space: add a pendulum hanging at 60°; creation drag always adjusts length (like Shift)
-    addPendulum(w.x,w.y,MIN_L,Math.PI/3);
-    dragState={kind:'bob',i:pendulums.length-1,shift:true};
-    pendulums[pendulums.length-1].omega=0;
-    canvas.classList.add('grabbing');
+    if(e.pointerType==='touch'){pendingTapAdd={sx:e.clientX,sy:e.clientY,wx:w.x,wy:w.y};}
+    else{
+      // empty space: add a pendulum hanging at 60°; creation drag always adjusts length (like Shift)
+      addPendulum(w.x,w.y,MIN_L,Math.PI/3);
+      dragState={kind:'bob',i:pendulums.length-1,shift:true};
+      pendulums[pendulums.length-1].omega=0;
+      syncGrab();
+    }
   }
 });
 canvas.addEventListener('pointermove',e=>{
+  if(activePointers.has(e.pointerId))activePointers.set(e.pointerId,{x:e.clientX,y:e.clientY});
+  if(gesture&&activePointers.size>=2){
+    const pts=[...activePointers.values()];
+    const d=Math.max(1,Math.hypot(pts[0].x-pts[1].x,pts[0].y-pts[1].y));
+    const cx=(pts[0].x+pts[1].x)/2,cy=(pts[0].y+pts[1].y)/2;
+    const ns=Math.max(0.25,Math.min(6,gesture.s0*d/gesture.d0));
+    viewScale=ns;
+    viewOX=cx-(gesture.cx-gesture.ox0)*ns/gesture.s0;
+    viewOY=cy-(gesture.cy-gesture.oy0)*ns/gesture.s0;
+    updateZoomStatus();
+    return;
+  }
+  if(pendingTapAdd&&Math.hypot(e.clientX-pendingTapAdd.sx,e.clientY-pendingTapAdd.sy)>12)pendingTapAdd=null;
   const w=toWorld(e.clientX,e.clientY);
   if(dragState){
     if(dragState.kind==='pan'){
@@ -180,13 +227,15 @@ canvas.addEventListener('pointermove',e=>{
     const deg=(((p.theta*180/Math.PI)%360+360)%360);
     statusEl.textContent='Pendulum '+(bi+1)+'/'+pendulums.length+' — L '+p.L.toFixed(2)+' m · θ '+deg.toFixed(1)+'° · ω '+p.omega.toFixed(2)+' rad/s · T small-angle '+(2*Math.PI*Math.sqrt(p.L/g)).toFixed(2)+' s'+(p.measT?' · T measured '+p.measT.toFixed(2)+' s':'')+'  •  '+HINT;
   }else{
-    statusEl.textContent=HINT;
+    updateZoomStatus();
   }
 });
-function endDrag(){dragState=null;canvas.classList.remove('grabbing');}
-canvas.addEventListener('pointerup',endDrag);
-canvas.addEventListener('pointercancel',endDrag);
-window.addEventListener('blur',endDrag);
+function syncGrab(){canvas.classList.toggle('grabbing',!!dragState||!!gesture);}
+function endDrag(){dragState=null;}
+function releasePointer(e){activePointers.delete(e.pointerId);if(activePointers.size<2)gesture=null;if(pendingTapAdd&&!gesture){addPendulum(pendingTapAdd.wx,pendingTapAdd.wy,MIN_L,Math.PI/3);pendingTapAdd=null;}endDrag();syncGrab();}
+canvas.addEventListener('pointerup',releasePointer);
+canvas.addEventListener('pointercancel',e=>{activePointers.delete(e.pointerId);if(activePointers.size<2)gesture=null;pendingTapAdd=null;endDrag();syncGrab();});
+window.addEventListener('blur',()=>{activePointers.clear();gesture=null;pendingTapAdd=null;endDrag();syncGrab();});
 
 canvas.addEventListener('mousedown',e=>{if(e.button===1)e.preventDefault();}); // stop middle-click autoscroll
 canvas.addEventListener('contextmenu',e=>{
@@ -204,11 +253,16 @@ canvas.addEventListener('wheel',e=>{
   viewOX=e.clientX-(e.clientX-viewOX)*k;
   viewOY=e.clientY-(e.clientY-viewOY)*k;
   viewScale=ns;
+  updateZoomStatus();
 },{passive:false});
 
+function resetView(){viewScale=1;viewOX=0;viewOY=0;updateZoomStatus();}
 window.addEventListener('keydown',e=>{
-  if(e.target&&(e.target.tagName==='INPUT'||e.target.tagName==='TEXTAREA'))return;
+  if(e.target&&(e.target.tagName==='TEXTAREA'||(e.target.tagName==='INPUT'&&e.target.type!=='range')))return; // range sliders keep arrow-key tuning but don't swallow shortcuts
   if(e.key===' '){e.preventDefault();setRunning(!running);}
+  else if(e.key==='r'||e.key==='R'){resetView();}
+  else if(e.key==='d'||e.key==='D'){demo();}
+  else if(e.key==='c'||e.key==='C'){clearBtn.click();}
 });
 
 // ---------- drawing ----------
@@ -292,6 +346,19 @@ function frame(now){
     const T=p.measT?p.measT.toFixed(2)+' s':(2*Math.PI*Math.sqrt(p.L/g)).toFixed(2)+' s';
     ctx.fillText('θ '+deg.toFixed(0)+'° · T '+T,b.x,b.y+24*VS);
   });
+
+  // screen-space overlays
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+  ctx.textAlign='center';
+  if(!running){
+    const th=document.getElementById('toolbar').offsetHeight||44;
+    ctx.fillStyle='rgba(232,163,61,.95)';ctx.font='600 13px system-ui,sans-serif';
+    ctx.fillText('PAUSED — press Space or Resume to continue',W/2,th+22);
+  }
+  if(!pendulums.length){
+    ctx.fillStyle='#6d829e';ctx.font='14px system-ui,sans-serif';
+    ctx.fillText('No pendulums — click or tap anywhere to add one, or press D for the demo',W/2,H/2);
+  }
 
   requestAnimationFrame(frame);
 }
