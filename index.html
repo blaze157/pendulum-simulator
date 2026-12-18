@@ -48,7 +48,7 @@ let viewScale=1,viewOX=0,viewOY=0;
 let hoverIdx=-1;
 let dragState=null;              // {kind:'bob'|'pivot', i, shift}
 const TRACE_MS=2500;
-const HINT='Drag a bob to set its angle, release to swing (it freezes while held; hold Shift while dragging to change its length). Click empty space to add a pendulum — its length follows your cursor until you release. Drag a pivot to move it. Right-click a bob to remove it. Scroll to zoom. Space pauses.';
+const HINT='Drag a bob to set its angle, release to swing (it freezes while held; hold Shift while dragging to change its length). Click empty space to add a pendulum (default L=1 m) — its length follows your cursor until you release. Drag a pivot to move it. Middle-drag pans the view. Right-click a bob to remove it. Scroll to zoom. Space pauses.';
 statusEl.textContent=HINT;
 
 // ---------- controls ----------
@@ -130,13 +130,19 @@ canvas.addEventListener('pointerdown',e=>{
   if(e.button===2)return; // right button handled by contextmenu
   const w=toWorld(e.clientX,e.clientY);
   try{canvas.setPointerCapture(e.pointerId);}catch(_){}
+  if(e.button===1){ // middle button: pan the view
+    e.preventDefault();
+    dragState={kind:'pan',sx:e.clientX,sy:e.clientY,ox:viewOX,oy:viewOY};
+    canvas.classList.add('grabbing');
+    return;
+  }
   const bi=nearestBob(w.x,w.y,18);
   const pi=bi<0?nearestPivot(w.x,w.y,16):-1;
   if(bi>=0){dragState={kind:'bob',i:bi,shift:e.shiftKey};pendulums[bi].omega=0;canvas.classList.add('grabbing');}
   else if(pi>=0){dragState={kind:'pivot',i:pi};canvas.classList.add('grabbing');}
   else{
     // empty space: add a pendulum hanging at 60°; creation drag always adjusts length (like Shift)
-    addPendulum(w.x,w.y,1.5,Math.PI/3);
+    addPendulum(w.x,w.y,1,Math.PI/3);
     dragState={kind:'bob',i:pendulums.length-1,shift:true};
     pendulums[pendulums.length-1].omega=0;
     canvas.classList.add('grabbing');
@@ -145,6 +151,11 @@ canvas.addEventListener('pointerdown',e=>{
 canvas.addEventListener('pointermove',e=>{
   const w=toWorld(e.clientX,e.clientY);
   if(dragState){
+    if(dragState.kind==='pan'){
+      viewOX=dragState.ox+(e.clientX-dragState.sx);
+      viewOY=dragState.oy+(e.clientY-dragState.sy);
+      return;
+    }
     const p=pendulums[dragState.i];
     if(!p){dragState=null;return;}
     if(dragState.kind==='bob'){
@@ -176,6 +187,7 @@ canvas.addEventListener('pointerup',endDrag);
 canvas.addEventListener('pointercancel',endDrag);
 window.addEventListener('blur',endDrag);
 
+canvas.addEventListener('mousedown',e=>{if(e.button===1)e.preventDefault();}); // stop middle-click autoscroll
 canvas.addEventListener('contextmenu',e=>{
   e.preventDefault();
   const w=toWorld(e.clientX,e.clientY);
