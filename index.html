@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pendulum Simulator</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#14171c;font-family:system-ui,-apple-system,sans-serif;color:#dfe6ef;user-select:none;-webkit-user-select:none}
+#c{display:block;touch-action:none}
+#c.grabbing{cursor:grabbing}
+#toolbar{position:fixed;top:0;left:0;right:0;display:flex;gap:6px;align-items:center;padding:8px 10px;background:rgba(18,21,26,.94);border-bottom:1px solid #2a303a;flex-wrap:wrap;z-index:5}
+button{background:#232a34;color:#dfe6ef;border:1px solid #344052;border-radius:6px;padding:6px 10px;cursor:pointer;font-size:13px}
+button:hover{background:#2c3542}
+button.active{background:#2f6fb3;border-color:#5a9ce0;color:#fff}
+input[type=range]{width:110px;accent-color:#2f6fb3;cursor:pointer}
+.rangeVal{font-size:12px;color:#8fa1b8;min-width:48px;text-align:right;font-variant-numeric:tabular-nums}
+label{font-size:13px;color:#9fb0c6;display:flex;align-items:center;gap:5px}
+#status{margin-left:auto;font-size:12px;color:#8fa1b8;max-width:44vw;text-align:right}
+#sep{width:1px;height:22px;background:#344052;margin:0 4px}
+</style>
+</head>
+<body>
+<div id="toolbar">
+  <button id="demoBtn" title="Three pendulums with lengths 1 : 2 : 4 — periods scale as √L">Demo 1:2:4</button>
+  <button id="pauseBtn" title="Pause / resume (Space)">Pause</button>
+  <button id="clearBtn" title="Remove all pendulums">Clear</button>
+  <div id="sep"></div>
+  <label title="Gravitational acceleration g">Gravity <input id="gravInput" type="range" min="1" max="25" step="0.1" value="9.8"><span class="rangeVal" id="gravVal"></span></label>
+  <label title="Viscous damping on angular velocity (1/s)">Damping <input id="dampInput" type="range" min="0" max="0.5" step="0.01" value="0"><span class="rangeVal" id="dampVal"></span></label>
+  <label title="Simulation speed multiplier">Speed <input id="speedInput" type="range" min="0.1" max="3" step="0.1" value="1"><span class="rangeVal" id="speedVal"></span></label>
+  <span id="status"></span>
+</div>
+<canvas id="c"></canvas>
+<div id="supportBtns" style="position:fixed;right:12px;bottom:12px;z-index:6;display:flex;flex-direction:column;gap:8px;align-items:flex-end"><a href="https://github.com/blaze157/tool-ideas/discussions/new/choose" target="_blank" rel="noopener" style="display:inline-flex;align-items:center;gap:6px;background:#2f6fb3;color:#fff;font:600 13px system-ui,sans-serif;padding:8px 14px;border-radius:8px;text-decoration:none;box-shadow:0 2px 8px rgba(0,0,0,.35)">💡 Request a tool</a><a href="https://ko-fi.com/kylebooth" target="_blank" rel="noopener" style="display:inline-flex;align-items:center;gap:6px;background:#29ABE0;color:#fff;font:600 13px system-ui,sans-serif;padding:8px 14px;border-radius:8px;text-decoration:none;box-shadow:0 2px 8px rgba(0,0,0,.35)">☕ Support on Ko-Fi</a></div>
+<script>
+"use strict";
+const canvas=document.getElementById('c');
+const ctx=canvas.getContext('2d');
+const statusEl=document.getElementById('status');
+
+// ---------- state ----------
+const PX_PER_M=120;               // world scale: 1 metre = 120 px
+let pendulums=[];                // {px,py,L,theta,omega,prevTheta,crossT,trail:[{x,y,t}]}
+let g=9.8, damping=0, timeScale=1;
+let running=true;
+let W=0,H=0,DPR=1;
+let viewScale=1,viewOX=0,viewOY=0;
+let hoverIdx=-1;
+let dragState=null;              // {kind:'bob'|'pivot', i, shift}
+const TRACE_MS=2500;
+const HINT='Drag a bob to set its angle, release to swing (hold Shift while dragging to change its length). Drag a pivot to move it. Click empty space to add a pendulum. Right-click a bob to remove it. Scroll to zoom. Space pauses.';
+statusEl.textContent=HINT;
+
+// ---------- controls ----------
+function bindSlider(id,valId,fmt,apply){
+  const inp=document.getElementById(id),out=document.getElementById(valId);
+  const sync=()=>{const v=+inp.value;out.textContent=fmt(v);apply(v);};
+  inp.addEventListener('input',sync);sync();
+}
+bindSlider('gravInput','gravVal',v=>v.toFixed(1)+' m/s²',v=>{g=v;});
+bindSlider('dampInput','dampVal',v=>v.toFixed(2),v=>{damping=v;});
+bindSlider('speedInput','speedVal',v=>'×'+v.toFixed(1),v=>{timeScale=v;});
+const pauseBtn=document.getElementById('pauseBtn');
+function setRunning(r){running=r;pauseBtn.textContent=r?'Pause':'Resume';pauseBtn.classList.toggle('active',!r);}
+pauseBtn.addEventListener('click',()=>setRunning(!running));
+document.getElementById('clearBtn').addEventListener('click',()=>{pendulums=[];hoverIdx=-1;dragState=null;});
+document.getElementById('demoBtn').addEventListener('click',demo);
+
+// ---------- setup ----------
+function resize(){DPR=window.devicePixelRatio||1;W=window.innerWidth;H=window.innerHeight;canvas.width=Math.round(W*DPR);canvas.height=Math.round(H*DPR);canvas.style.width=W+'px';canvas.style.height=H+'px';}
+window.addEventListener('resize',resize);resize();
+
+function addPendulum(px,py,L,theta){
+  pendulums.push({px:px,py:py,L:L,theta:theta,omega:0,prevTheta:theta,crossT:0,trail:[]});
+}
+function demo(){
+  pendulums=[];hoverIdx=-1;dragState=null;
+  const cy=110,cx=W/2;
+  // lengths 1:2:4 metres — periods scale as √L (1 : 1.41 : 2)
+  addPendulum(cx-320,cy,1,Math.PI/3);
+  addPendulum(cx,    cy,2,Math.PI/4);
+  addPendulum(cx+320,cy,4,Math.PI/6);
+}
+demo();
+
+// ---------- physics: RK4 on θ'' = -(g/L)·sinθ - b·θ' ----------
+function stepPendulum(p,h){
+  const kL=Math.max(0.05,p.L);
+  const a=(th,om)=>-(g/kL)*Math.sin(th)-damping*om;
+  // standard RK4 on (theta, omega)
+  const f1t=p.omega,            f1o=a(p.theta,p.omega);
+  const f2t=p.omega+0.5*h*f1o, f2o=a(p.theta+0.5*h*f1t,p.omega+0.5*h*f1o);
+  const f3t=p.omega+0.5*h*f2o, f3o=a(p.theta+0.5*h*f2t,p.omega+0.5*h*f2o);
+  const f4t=p.omega+h*f3o,      f4o=a(p.theta+h*f3t,p.omega+h*f3o);
+  p.theta+=h/6*(f1t+2*f2t+2*f3t+f4t);
+  p.omega+=h/6*(f1o+2*f2o+2*f3o+f4o);
+}
+let simTime=0;
+function physics(dt){
+  const h=1/240;
+  let acc=dt;
+  let guard=0;
+  while(acc>1e-9&&guard<2000){
+    const step=Math.min(h,acc);
+    for(const p of pendulums)stepPendulum(p,step);
+    simTime+=step;acc-=step;guard++;
+  }
+  // period measurement: positive-going zero crossings of θ
+  for(const p of pendulums){
+    if(p.prevTheta<0&&p.theta>=0&&Math.abs(p.omega)>1e-6){
+      if(p.crossT>0){
+        const T=simTime-p.crossT;
+        p.measT=p.measT?0.7*p.measT+0.3*T:T; // smoothed
+      }
+      p.crossT=simTime;
+    }
+    p.prevTheta=p.theta;
+  }
+}
+
+// ---------- interaction ----------
+function toWorld(sx,sy){return {x:(sx-viewOX)/viewScale,y:(sy-viewOY)/viewScale};}
+function bobPos(p){return {x:p.px+Math.sin(p.theta)*p.L*PX_PER_M,y:p.py+Math.cos(p.theta)*p.L*PX_PER_M};}
+function nearestBob(x,y,r){r/=viewScale;let best=-1,bd=r*r;pendulums.forEach((p,i)=>{const b=bobPos(p);const d=(b.x-x)*(b.x-x)+(b.y-y)*(b.y-y);if(d<bd){bd=d;best=i;}});return best;}
+function nearestPivot(x,y,r){r/=viewScale;let best=-1,bd=r*r;pendulums.forEach((p,i)=>{const d=(p.px-x)*(p.px-x)+(p.py-y)*(p.py-y);if(d<bd){bd=d;best=i;}});return best;}
+
+canvas.addEventListener('pointerdown',e=>{
+  if(e.button===2)return; // right button handled by contextmenu
+  const w=toWorld(e.clientX,e.clientY);
+  try{canvas.setPointerCapture(e.pointerId);}catch(_){}
+  const bi=nearestBob(w.x,w.y,18);
+  const pi=bi<0?nearestPivot(w.x,w.y,16):-1;
+  if(bi>=0){dragState={kind:'bob',i:bi,shift:e.shiftKey};canvas.classList.add('grabbing');}
+  else if(pi>=0){dragState={kind:'pivot',i:pi};canvas.classList.add('grabbing');}
+  else{
+    // empty space: add a pendulum hanging at 60°
+    addPendulum(w.x,w.y,1.5,Math.PI/3);
+    dragState={kind:'bob',i:pendulums.length-1,shift:e.shiftKey};
+    canvas.classList.add('grabbing');
+  }
+});
+canvas.addEventListener('pointermove',e=>{
+  const w=toWorld(e.clientX,e.clientY);
+  if(dragState){
+    const p=pendulums[dragState.i];
+    if(!p){dragState=null;return;}
+    if(dragState.kind==='bob'){
+      const dx=w.x-p.px,dy=w.y-p.py;
+      p.theta=Math.atan2(dx,dy);
+      p.omega=0;p.prevTheta=p.theta;p.crossT=0;p.measT=0;
+      if(dragState.shift||e.shiftKey){
+        const d=Math.hypot(dx,dy)/PX_PER_M;
+        p.L=Math.max(0.25,Math.min(6,d));
+      }
+      p.trail.length=0;
+    }else{
+      p.px=w.x;p.py=w.y;p.trail.length=0;
+    }
+    return;
+  }
+  const bi=nearestBob(w.x,w.y,18);
+  hoverIdx=bi;
+  if(bi>=0){
+    const p=pendulums[bi];
+    const deg=(((p.theta*180/Math.PI)%360+360)%360);
+    statusEl.textContent='Pendulum '+(bi+1)+'/'+pendulums.length+' — L '+p.L.toFixed(2)+' m · θ '+deg.toFixed(1)+'° · ω '+p.omega.toFixed(2)+' rad/s · T small-angle '+(2*Math.PI*Math.sqrt(p.L/g)).toFixed(2)+' s'+(p.measT?' · T measured '+p.measT.toFixed(2)+' s':'')+'  •  '+HINT;
+  }else{
+    statusEl.textContent=HINT;
+  }
+});
+function endDrag(){dragState=null;canvas.classList.remove('grabbing');}
+canvas.addEventListener('pointerup',endDrag);
+canvas.addEventListener('pointercancel',endDrag);
+window.addEventListener('blur',endDrag);
+
+canvas.addEventListener('contextmenu',e=>{
+  e.preventDefault();
+  const w=toWorld(e.clientX,e.clientY);
+  const bi=nearestBob(w.x,w.y,20);
+  if(bi>=0){pendulums.splice(bi,1);hoverIdx=-1;}
+});
+
+canvas.addEventListener('wheel',e=>{
+  e.preventDefault();
+  let dy=e.deltaY;if(e.deltaMode===1)dy*=16;
+  const ns=Math.max(0.25,Math.min(6,viewScale*Math.exp(-dy*0.0015)));
+  const k=ns/viewScale;
+  viewOX=e.clientX-(e.clientX-viewOX)*k;
+  viewOY=e.clientY-(e.clientY-viewOY)*k;
+  viewScale=ns;
+},{passive:false});
+
+window.addEventListener('keydown',e=>{
+  if(e.target&&(e.target.tagName==='INPUT'||e.target.tagName==='TEXTAREA'))return;
+  if(e.key===' '){e.preventDefault();setRunning(!running);}
+});
+
+// ---------- drawing ----------
+function drawGroundSymbol(x,y,VS){
+  ctx.strokeStyle='#e8a33d';ctx.fillStyle='#e8a33d';ctx.lineWidth=2*VS;
+  ctx.beginPath();ctx.arc(x,y,5.5*VS,0,Math.PI*2);ctx.fill();
+  ctx.beginPath();ctx.moveTo(x-15*VS,y+11*VS);ctx.lineTo(x+15*VS,y+11*VS);ctx.stroke();
+  for(let k=-1;k<=1;k++){
+    ctx.beginPath();ctx.moveTo(x+k*10*VS-3*VS,y+11*VS);ctx.lineTo(x+k*10*VS+5*VS,y+3*VS);ctx.stroke();
+  }
+}
+function sampleTrails(now){
+  for(const p of pendulums){
+    const pts=p.trail;
+    while(pts.length&&now-pts[0].t>TRACE_MS)pts.shift();
+    const b=bobPos(p);
+    if(!pts.length)pts.push({x:b.x,y:b.y,t:now});
+    else{
+      const last=pts[pts.length-1];
+      if(Math.abs(b.x-last.x)>0.75||Math.abs(b.y-last.y)>0.75){
+        pts.push({x:b.x,y:b.y,t:now});
+        if(pts.length>2000)pts.shift();
+      }
+    }
+  }
+}
+function drawTrails(now,VS){
+  ctx.lineCap='round';ctx.lineJoin='round';
+  for(const p of pendulums){
+    const pts=p.trail;
+    for(let k=1;k<pts.length;k++){
+      const a=pts[k-1],b=pts[k];
+      const al=Math.max(0,1-(now-b.t)/TRACE_MS);
+      if(al<=0)continue;
+      ctx.strokeStyle='rgba(196,132,252,'+(al*0.9).toFixed(3)+')';
+      ctx.lineWidth=2*VS;
+      ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();
+    }
+  }
+}
+
+let lastT=performance.now();
+function frame(now){
+  const dtReal=Math.min(0.05,(now-lastT)/1000);
+  lastT=now;
+  if(running)physics(dtReal*timeScale);
+
+  const VS=1/viewScale;  ctx.setTransform(DPR,0,0,DPR,0,0);
+  ctx.fillStyle='#14171c';ctx.fillRect(0,0,W,H);
+  ctx.setTransform(DPR*viewScale,0,0,DPR*viewScale,DPR*viewOX,DPR*viewOY);
+
+  // grid
+  let grid=40;while(grid*viewScale<12)grid*=2;
+  const wx0=(0-viewOX)/viewScale,wx1=(W-viewOX)/viewScale,wy0=(0-viewOY)/viewScale,wy1=(H-viewOY)/viewScale;
+  ctx.strokeStyle='#1c222b';ctx.lineWidth=VS;ctx.beginPath();
+  for(let x=Math.floor(wx0/grid)*grid;x<=wx1;x+=grid){ctx.moveTo(x,wy0);ctx.lineTo(x,wy1);}
+  for(let y=Math.floor(wy0/grid)*grid;y<=wy1;y+=grid){ctx.moveTo(wx0,y);ctx.lineTo(wx1,y);}
+  ctx.stroke();
+
+  sampleTrails(now);
+  drawTrails(now,VS);
+
+  // pendulums
+  pendulums.forEach((p,i)=>{
+    const b=bobPos(p);
+    const hot=(i===hoverIdx)||(dragState&&dragState.i===i);
+    // rod
+    ctx.strokeStyle=hot?'#e8a33d':'#4a7dbf';
+    ctx.lineWidth=(hot?5:3.5)*VS;ctx.lineCap='round';
+    ctx.beginPath();ctx.moveTo(p.px,p.py);ctx.lineTo(b.x,b.y);ctx.stroke();
+    // pivot with ground symbol
+    drawGroundSymbol(p.px,p.py,VS);
+    // bob
+    ctx.fillStyle=hot?'#e8a33d':'#cfe0f4';
+    ctx.beginPath();ctx.arc(b.x,b.y,9*VS,0,Math.PI*2);ctx.fill();
+    ctx.strokeStyle='rgba(20,23,28,.6)';ctx.lineWidth=1.5*VS;ctx.stroke();
+    // label: angle + period
+    const deg=(((p.theta*180/Math.PI)%360+360)%360);
+    ctx.fillStyle=hot?'#e8a33d':'#6d829e';
+    ctx.font=(11*VS)+'px system-ui,sans-serif';ctx.textAlign='center';
+    const T=p.measT?p.measT.toFixed(2)+' s':(2*Math.PI*Math.sqrt(p.L/g)).toFixed(2)+' s';
+    ctx.fillText('θ '+deg.toFixed(0)+'° · T '+T,b.x,b.y+24*VS);
+  });
+
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// test hook (harmless in production)
+window.__sim={get pendulums(){return pendulums;},get running(){return running;},get viewScale(){return viewScale;},get viewOX(){return viewOX;},get viewOY(){return viewOY;}};
+</script>
+</body>
+</html>
