@@ -48,7 +48,7 @@ let viewScale=1,viewOX=0,viewOY=0;
 let hoverIdx=-1;
 let dragState=null;              // {kind:'bob'|'pivot', i, shift}
 const TRACE_MS=2500;
-const HINT='Drag a bob to set its angle, release to swing (hold Shift while dragging to change its length). Drag a pivot to move it. Click empty space to add a pendulum. Right-click a bob to remove it. Scroll to zoom. Space pauses.';
+const HINT='Drag a bob to set its angle, release to swing (it freezes while held; hold Shift while dragging to change its length). Click empty space to add a pendulum — its length follows your cursor until you release. Drag a pivot to move it. Right-click a bob to remove it. Scroll to zoom. Space pauses.';
 statusEl.textContent=HINT;
 
 // ---------- controls ----------
@@ -100,13 +100,15 @@ function physics(dt){
   const h=1/240;
   let acc=dt;
   let guard=0;
+  const heldP=dragState&&dragState.kind==='bob'?pendulums[dragState.i]:null;
   while(acc>1e-9&&guard<2000){
     const step=Math.min(h,acc);
-    for(const p of pendulums)stepPendulum(p,step);
+    for(const p of pendulums){if(p===heldP)continue;stepPendulum(p,step);}
     simTime+=step;acc-=step;guard++;
   }
   // period measurement: positive-going zero crossings of θ
   for(const p of pendulums){
+    if(p===heldP)continue;
     if(p.prevTheta<0&&p.theta>=0&&Math.abs(p.omega)>1e-6){
       if(p.crossT>0){
         const T=simTime-p.crossT;
@@ -130,12 +132,13 @@ canvas.addEventListener('pointerdown',e=>{
   try{canvas.setPointerCapture(e.pointerId);}catch(_){}
   const bi=nearestBob(w.x,w.y,18);
   const pi=bi<0?nearestPivot(w.x,w.y,16):-1;
-  if(bi>=0){dragState={kind:'bob',i:bi,shift:e.shiftKey};canvas.classList.add('grabbing');}
+  if(bi>=0){dragState={kind:'bob',i:bi,shift:e.shiftKey};pendulums[bi].omega=0;canvas.classList.add('grabbing');}
   else if(pi>=0){dragState={kind:'pivot',i:pi};canvas.classList.add('grabbing');}
   else{
-    // empty space: add a pendulum hanging at 60°
+    // empty space: add a pendulum hanging at 60°; creation drag always adjusts length (like Shift)
     addPendulum(w.x,w.y,1.5,Math.PI/3);
-    dragState={kind:'bob',i:pendulums.length-1,shift:e.shiftKey};
+    dragState={kind:'bob',i:pendulums.length-1,shift:true};
+    pendulums[pendulums.length-1].omega=0;
     canvas.classList.add('grabbing');
   }
 });
@@ -150,7 +153,7 @@ canvas.addEventListener('pointermove',e=>{
       p.omega=0;p.prevTheta=p.theta;p.crossT=0;p.measT=0;
       if(dragState.shift||e.shiftKey){
         const d=Math.hypot(dx,dy)/PX_PER_M;
-        p.L=Math.max(0.25,Math.min(6,d));
+        p.L=Math.max(0.05,d); // no max length
       }
       p.trail.length=0;
     }else{
@@ -282,7 +285,7 @@ function frame(now){
 requestAnimationFrame(frame);
 
 // test hook (harmless in production)
-window.__sim={get pendulums(){return pendulums;},get running(){return running;},get viewScale(){return viewScale;},get viewOX(){return viewOX;},get viewOY(){return viewOY;}};
+window.__sim={get pendulums(){return pendulums;},get running(){return running;},get viewScale(){return viewScale;},get viewOX(){return viewOX;},get viewOY(){return viewOY;},get dragState(){return dragState;},get hoverIdx(){return hoverIdx;}};
 </script>
 </body>
 </html>
