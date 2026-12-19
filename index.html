@@ -15,21 +15,32 @@ button.active{background:#2f6fb3;border-color:#5a9ce0;color:#fff}
 input[type=range]{width:110px;accent-color:#2f6fb3;cursor:pointer}
 .rangeVal{font-size:12px;color:#8fa1b8;min-width:48px;text-align:right;font-variant-numeric:tabular-nums}
 label{font-size:13px;color:#9fb0c6;display:flex;align-items:center;gap:5px}
-#status{margin-left:auto;font-size:12px;color:#8fa1b8;max-width:44vw;text-align:right}
+#status{margin-left:auto;font-size:12px;color:#8fa1b8;max-width:44vw;text-align:right;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 #sep{width:1px;height:22px;background:#344052;margin:0 4px}
+#modeSeg{display:inline-flex;border:1px solid #344052;border-radius:6px;overflow:hidden}
+#modeSeg button{border:0;border-radius:0}
+#modeSeg button+button{border-left:1px solid #344052}
 @media (max-width:900px){#toolbar{padding:6px 8px;gap:8px}button{padding:10px 14px;font-size:14px}#status{margin-left:0;order:10;flex-basis:100%;max-width:none;text-align:left}}
 </style>
 </head>
 <body>
 <div id="toolbar">
+  <span id="modeSeg" role="group" aria-label="Pendulum type">
+    <button id="modeS" class="active" title="Single pendulums — θ'' = -(g/L)·sinθ (M toggles)">Single</button>
+    <button id="modeD" title="Double pendulums — full nonlinear chaos (M toggles)">Double</button>
+  </span>
   <button id="demoBtn" title="Three pendulums with lengths 1 · 2 · 4 — periods scale as √L">Demo 1·2·4</button>
   <button id="pauseBtn" title="Pause / resume (Space)">Pause</button>
-  <button id="clearBtn" title="Remove all pendulums (C — asks to confirm)">Clear</button>
+  <button id="clearBtn" title="Remove all single pendulums (C — asks to confirm)">Clear</button>
   <button id="resetBtn" title="Reset pan & zoom (R)">Reset view</button>
   <div id="sep"></div>
   <label title="Gravitational acceleration g">Gravity <input id="gravInput" type="range" min="1" max="25" step="0.1" value="9.8"><span class="rangeVal" id="gravVal"></span></label>
   <label title="Viscous damping on angular velocity (1/s)">Damping <input id="dampInput" type="range" min="0" max="0.5" step="0.01" value="0"><span class="rangeVal" id="dampVal"></span></label>
   <label title="Simulation speed multiplier">Speed <input id="speedInput" type="range" min="0.1" max="3" step="0.1" value="1"><span class="rangeVal" id="speedVal"></span></label>
+  <span id="massWrap" style="display:none">
+    <label title="Mass of the inner bob (kg) — applies to every double pendulum">Mass 1 (all) <input id="m1Input" type="range" min="0.1" max="5" step="0.1" value="1"><span class="rangeVal" id="m1Val"></span></label>
+    <label title="Mass of the outer bob (kg) — applies to every double pendulum">Mass 2 (all) <input id="m2Input" type="range" min="0.1" max="5" step="0.1" value="1"><span class="rangeVal" id="m2Val"></span></label>
+  </span>
   <span id="status"></span>
 </div>
 <canvas id="c"></canvas>
@@ -42,22 +53,28 @@ const statusEl=document.getElementById('status');
 
 // ---------- state ----------
 const PX_PER_M=120;               // world scale: 1 metre = 120 px
-const MIN_L=0.05;                // minimum pendulum length in metres (also the creation default)
-let pendulums=[];                // {px,py,L,theta,omega,prevTheta,crossT,trail:[{x,y,t}]}
+const MIN_L=0.05;                // minimum rod length in metres (also the creation default)
+let mode='single';               // 'single' | 'double'
+let pendulums=[];               // single: {px,py,L,theta,omega,prevTheta,crossT,measT,trail}
+let dps=[];                     // double: {px,py,L1,L2,m1,m2,th1,w1,th2,w2,placing,trail}
+let placingIdx=-1;              // index into dps awaiting second-leg placement (-1 = none)
 let g=9.8, damping=0, timeScale=1;
 let running=true;
 let W=0,H=0,DPR=1;
 let viewScale=1,viewOX=0,viewOY=0;
 let hoverIdx=-1;
-let dragState=null;              // {kind:'bob'|'pivot'|'pan', i, shift}
+let dragState=null;              // {kind:'bob'|'pivot'|'pan', i, bob, shift, sx,sy,ox,oy}
 const activePointers=new Map();  // pointerId → {x,y} (multi-touch)
 let gesture=null;                // two-finger pan+pinch: {d0,cx,cy,ox0,oy0,s0}
-let lastTap={i:-1,t:0};          // touch double-tap-to-remove
+let lastTap={key:'',t:0};        // touch double-tap-to-remove
 let pendingTapAdd=null;          // touch tap-on-empty adds on release
 const TRACE_MS=2500;
-const HINT='Drag a bob to set its angle (hold Shift to change its length) · click or tap empty space to add one · drag a pivot to move it · middle-drag or two-finger drag pans · scroll or pinch zooms · right-click, or double-tap on touch, removes a bob · R or Reset restores the view · Space pauses · C clears · D loads the demo';
-statusEl.textContent=HINT;statusEl.title='θ = angle from vertical · ω = angular velocity · T = period in seconds';
-function updateZoomStatus(){statusEl.textContent=HINT+(viewScale!==1?'  ·  zoom '+Math.round(viewScale*100)+'%':'');}
+const HINTS={
+  single:'Drag a bob to set its angle (Shift+drag changes its length) · click or tap empty space to add one · drag a pivot to move it · middle-drag or two-finger drag pans · scroll or pinch zooms · right-click, or double-tap on touch, removes one · M switches to double · R or Reset restores the view · Space pauses · C clears · D loads the demo',
+  double:'Drag the inner bob to aim rod 1 (Shift+drag sets its length) · click empty space to place the second bob — each click completes the previous pendulum and starts the next · Esc cancels a pending one · drag the outer bob to aim rod 2 (Shift+drag sets its length) · right-click, or double-tap on touch, removes one · M switches back to single · R or Reset restores the view · Space pauses · C clears · D loads the demo'
+};
+function currentHint(){return HINTS[mode];}
+function updateZoomStatus(){statusEl.textContent=currentHint()+(viewScale!==1?'  ·  zoom '+Math.round(viewScale*100)+'%':'');}
 
 // ---------- controls ----------
 function bindSlider(id,valId,fmt,apply){
@@ -68,6 +85,8 @@ function bindSlider(id,valId,fmt,apply){
 bindSlider('gravInput','gravVal',v=>v.toFixed(1)+' m/s²',v=>{g=v;});
 bindSlider('dampInput','dampVal',v=>v.toFixed(2),v=>{damping=v;});
 bindSlider('speedInput','speedVal',v=>'×'+v.toFixed(1),v=>{timeScale=v;});
+bindSlider('m1Input','m1Val',v=>v.toFixed(1)+' kg',v=>{for(const p of dps)p.m1=v;});
+bindSlider('m2Input','m2Val',v=>v.toFixed(1)+' kg',v=>{for(const p of dps)p.m2=v;});
 const pauseBtn=document.getElementById('pauseBtn');
 function setRunning(r){running=r;pauseBtn.textContent=r?'Pause':'Resume';pauseBtn.classList.toggle('active',!r);}
 pauseBtn.addEventListener('click',()=>setRunning(!running));
@@ -75,12 +94,37 @@ const clearBtn=document.getElementById('clearBtn');
 let clearTimer=null;
 function disarmClear(){if(clearTimer){clearTimeout(clearTimer);clearTimer=null;}delete clearBtn.dataset.armed;clearBtn.textContent='Clear';clearBtn.classList.remove('active');}
 clearBtn.addEventListener('click',()=>{
-  if(clearBtn.dataset.armed){pendulums=[];hoverIdx=-1;dragState=null;disarmClear();return;}
+  if(clearBtn.dataset.armed){
+    if(mode==='single'){pendulums=[];hoverIdx=-1;dragState=null;}
+    else{dps=[];placingIdx=-1;hoverIdx=-1;dragState=null;lastTap={key:'',t:0};pendingTapAdd=null;}
+    disarmClear();return;
+  }
   clearBtn.dataset.armed='1';clearBtn.textContent='Sure?';clearBtn.classList.add('active');
   clearTimer=setTimeout(disarmClear,2500);
 });
 document.getElementById('resetBtn').addEventListener('click',resetView);
 document.getElementById('demoBtn').addEventListener('click',demo);
+const modeSBtn=document.getElementById('modeS'),modeDBtn=document.getElementById('modeD');
+function setMode(m){
+  if(m===mode)return;
+  mode=m;
+  // cancel any half-finished placement so its pendulum unfreezes at minimum length
+  if(placingIdx>=0&&dps[placingIdx]){dps[placingIdx].placing=false;placingIdx=-1;}
+  hoverIdx=-1;dragState=null;lastTap={key:'',t:0};pendingTapAdd=null;
+  modeSBtn.classList.toggle('active',m==='single');
+  modeDBtn.classList.toggle('active',m==='double');
+  document.getElementById('massWrap').style.display=m==='double'?'contents':'none';
+  const demoBtn=document.getElementById('demoBtn');
+  demoBtn.textContent=m==='single'?'Demo 1·2·4':'Demo chaos';
+  demoBtn.title=m==='single'?'Three pendulums with lengths 1 · 2 · 4 — periods scale as √L':'Three double pendulums with varied lengths and release angles — watch chaos take hold';
+  clearBtn.title='Remove all '+(m==='single'?'single pendulums':'double pendulums')+' (C — asks to confirm)';
+  statusEl.title=(m==='single'?'θ = angle from vertical · ω = angular velocity · T = period in seconds':'θ = angle from vertical · ω = angular velocity · E = total mechanical energy');
+  // a mode switched into with nothing in it loads that mode's demo, so the canvas is never a dead end
+  if((m==='single'?pendulums:dps).length===0)demo();
+  updateZoomStatus();
+}
+modeSBtn.addEventListener('click',()=>setMode('single'));
+modeDBtn.addEventListener('click',()=>setMode('double'));
 
 // ---------- setup ----------
 function resize(){DPR=window.devicePixelRatio||1;W=window.innerWidth;H=window.innerHeight;canvas.width=Math.round(W*DPR);canvas.height=Math.round(H*DPR);canvas.style.width=W+'px';canvas.style.height=H+'px';}
@@ -89,17 +133,30 @@ window.addEventListener('resize',resize);resize();
 function addPendulum(px,py,L,theta){
   pendulums.push({px:px,py:py,L:L,theta:theta,omega:0,prevTheta:theta,crossT:0,trail:[]});
 }
+function addDP(px,py){
+  dps.push({px:px,py:py,L1:MIN_L,L2:0,m1:1,m2:1,th1:Math.PI/3,w1:0,th2:Math.PI/3,w2:0,placing:true,trail:[]});
+  placingIdx=dps.length-1;
+}
 function demo(){
-  pendulums=[];hoverIdx=-1;dragState=null;
-  const cy=110,cx=W/2;
-  // lengths 1:2:4 metres — periods scale as √L (1 : 1.41 : 2)
-  addPendulum(cx-320,cy,1,Math.PI/3);
-  addPendulum(cx,    cy,2,Math.PI/4);
-  addPendulum(cx+320,cy,4,Math.PI/6);
+  hoverIdx=-1;dragState=null;lastTap={key:'',t:0};pendingTapAdd=null;
+  const off=Math.min(320,W/3),cy=(document.getElementById('toolbar').offsetHeight||44)+66,cx=W/2;
+  if(mode==='single'){
+    pendulums=[];placingIdx=-1;
+    // lengths 1:2:4 metres — periods scale as √L (1 : 1.41 : 2)
+    addPendulum(cx-off,cy,1,Math.PI/3);
+    addPendulum(cx,    cy,2,Math.PI/4);
+    addPendulum(cx+off,cy,4,Math.PI/6);
+  }else{
+    dps=[];placingIdx=-1;
+    // varied length pairs and release angles — each traces a different attractor
+    dps.push({px:cx-off,py:cy,L1:1,   L2:1,   m1:1,m2:1,th1:Math.PI/2,     w1:0,th2:Math.PI/2,     w2:0,placing:false,trail:[]});
+    dps.push({px:cx,    py:cy,L1:1.5, L2:0.5, m1:1,m2:1,th1:Math.PI/3,     w1:0,th2:5*Math.PI/6,    w2:0,placing:false,trail:[]});
+    dps.push({px:cx+off,py:cy,L1:0.5, L2:1.5, m1:1,m2:1,th1:2*Math.PI/3,   w1:0,th2:Math.PI/6,      w2:0,placing:false,trail:[]});
+  }
 }
 demo();
 
-// ---------- physics: RK4 on θ'' = -(g/L)·sinθ - b·θ' ----------
+// ---------- physics: single pendulum, RK4 on θ'' = -(g/L)·sinθ - b·θ' ----------
 function stepPendulum(p,h){
   const kL=Math.max(MIN_L,p.L);
   const a=(th,om)=>-(g/kL)*Math.sin(th)-damping*om;
@@ -111,36 +168,127 @@ function stepPendulum(p,h){
   p.theta+=h/6*(f1t+2*f2t+2*f3t+f4t);
   p.omega+=h/6*(f1o+2*f2o+2*f3o+f4o);
 }
+// ---------- physics: double pendulum, RK4 on the full nonlinear equations ----------
+// Angles measured from vertical (y down). Derived from the Euler–Lagrange equations:
+//   (I)  (m1+m2)L1·α1 + m2L2cosδ·α2 = -(m1+m2)g·sinθ1 - m2L2ω2²·sinδ
+//   (II) L1cosδ·α1 + L2·α2          =  L1ω1²·sinδ - g·sinθ2        (δ = θ1-θ2)
+// solved for α1, α2 with det = L1L2(m1 + m2sin²δ) = L1L2·den/2.
+function dpAccel(p,th1,w1,th2,w2){
+  const L1=Math.max(MIN_L,p.L1),L2=Math.max(MIN_L,p.L2);
+  const m1=p.m1,m2=p.m2;
+  const d=th1-th2,sd=Math.sin(d),cd=Math.cos(d);
+  const den=2*(m1+m2*sd*sd);
+  const E=-(m1+m2)*g*Math.sin(th1)-m2*L2*w2*w2*sd;
+  const F=L1*w1*w1*sd-g*Math.sin(th2);
+  return [2*(E-m2*cd*F)/(L1*den)-damping*w1, 2*((m1+m2)*F-cd*E)/(L2*den)-damping*w2];
+}
+function dpF(s,p){const a=dpAccel(p,s[0],s[1],s[2],s[3]);return [s[1],a[0],s[3],a[1]];}
+function stepDP(p,h){
+  const s0=[p.th1,p.w1,p.th2,p.w2];
+  const k1=dpF(s0,p);
+  const k2=dpF([s0[0]+0.5*h*k1[0],s0[1]+0.5*h*k1[1],s0[2]+0.5*h*k1[2],s0[3]+0.5*h*k1[3]],p);
+  const k3=dpF([s0[0]+0.5*h*k2[0],s0[1]+0.5*h*k2[1],s0[2]+0.5*h*k2[2],s0[3]+0.5*h*k2[3]],p);
+  const k4=dpF([s0[0]+h*k3[0],s0[1]+h*k3[1],s0[2]+h*k3[2],s0[3]+h*k3[3]],p);
+  for(let i=0;i<4;i++)s0[i]+=h/6*(k1[i]+2*k2[i]+2*k3[i]+k4[i]);
+  p.th1=s0[0];p.w1=s0[1];p.th2=s0[2];p.w2=s0[3];
+}
+function dpEnergy(p){
+  const L1=Math.max(MIN_L,p.L1),L2=Math.max(MIN_L,p.L2);
+  const m1=p.m1,m2=p.m2;
+  const KE=0.5*m1*L1*L1*p.w1*p.w1+0.5*m2*(L1*L1*p.w1*p.w1+L2*L2*p.w2*p.w2+2*L1*L2*p.w1*p.w2*Math.cos(p.th1-p.th2));
+  const PE=-g*((m1+m2)*L1*Math.cos(p.th1)+m2*L2*Math.cos(p.th2));
+  return KE+PE;
+}
 let simTime=0;
 function physics(dt){
   const h=1/240;
   let acc=dt;
   let guard=0;
-  const heldP=dragState&&dragState.kind==='bob'?pendulums[dragState.i]:null;
-  while(acc>1e-9&&guard<2000){
-    const step=Math.min(h,acc);
-    for(const p of pendulums){if(p===heldP)continue;stepPendulum(p,step);}
-    simTime+=step;acc-=step;guard++;
-  }
-  // period measurement: positive-going zero crossings of θ
-  for(const p of pendulums){
-    if(p===heldP)continue;
-    if(p.prevTheta<0&&p.theta>=0&&Math.abs(p.omega)>1e-6){
-      if(p.crossT>0){
-        const T=simTime-p.crossT;
-        p.measT=p.measT?0.7*p.measT+0.3*T:T; // smoothed
-      }
-      p.crossT=simTime;
+  if(mode==='single'){
+    const heldP=dragState&&dragState.kind==='bob'?pendulums[dragState.i]:null;
+    while(acc>1e-9&&guard<2000){
+      const step=Math.min(h,acc);
+      for(const p of pendulums){if(p===heldP)continue;stepPendulum(p,step);}
+      simTime+=step;acc-=step;guard++;
     }
-    p.prevTheta=p.theta;
+    // period measurement: positive-going zero crossings of θ
+    for(const p of pendulums){
+      if(p===heldP)continue;
+      if(p.prevTheta<0&&p.theta>=0&&Math.abs(p.omega)>1e-6){
+        if(p.crossT>0){
+          const T=simTime-p.crossT;
+          p.measT=p.measT?0.7*p.measT+0.3*T:T; // smoothed
+        }
+        p.crossT=simTime;
+      }
+      p.prevTheta=p.theta;
+    }
+  }else{
+    const heldP=dragState&&dragState.kind==='bob'?dps[dragState.i]:null;
+    while(acc>1e-9&&guard<2000){
+      const step=Math.min(h,acc);
+      for(const p of dps){if(p===heldP||p.placing)continue;stepDP(p,step);}
+      acc-=step;guard++;
+    }
   }
 }
 
 // ---------- interaction ----------
 function toWorld(sx,sy){return {x:(sx-viewOX)/viewScale,y:(sy-viewOY)/viewScale};}
-function bobPos(p){return {x:p.px+Math.sin(p.theta)*p.L*PX_PER_M,y:p.py+Math.cos(p.theta)*p.L*PX_PER_M};}
-function nearestBob(x,y,r){r/=viewScale;let best=-1,bd=r*r;pendulums.forEach((p,i)=>{const b=bobPos(p);const d=(b.x-x)*(b.x-x)+(b.y-y)*(b.y-y);if(d<bd){bd=d;best=i;}});return best;}
-function nearestPivot(x,y,r){r/=viewScale;let best=-1,bd=r*r;pendulums.forEach((p,i)=>{const d=(p.px-x)*(p.px-x)+(p.py-y)*(p.py-y);if(d<bd){bd=d;best=i;}});return best;}
+function bob1Pos(p){const L1=Math.max(MIN_L,p.L1)*PX_PER_M;return {x:p.px+Math.sin(p.th1)*L1,y:p.py+Math.cos(p.th1)*L1};}
+function bob2Pos(p){const b1=bob1Pos(p),L2=Math.max(MIN_L,p.L2)*PX_PER_M;return {x:b1.x+Math.sin(p.th2)*L2,y:b1.y+Math.cos(p.th2)*L2};}
+function singleBobPos(p){return {x:p.px+Math.sin(p.theta)*p.L*PX_PER_M,y:p.py+Math.cos(p.theta)*p.L*PX_PER_M};}
+// returns {i,bob}; bob=0 for single mode, 1|2 for double. Placing dps only expose bob 1.
+function nearestBob(x,y,r){
+  r/=viewScale;let best=-1,bob=0,bd=r*r;
+  if(mode==='single'){
+    pendulums.forEach((p,i)=>{const b=singleBobPos(p);const d=(b.x-x)*(b.x-x)+(b.y-y)*(b.y-y);if(d<bd){bd=d;best=i;bob=0;}});
+  }else{
+    dps.forEach((p,i)=>{
+      const b1=bob1Pos(p);
+      const d1=(b1.x-x)*(b1.x-x)+(b1.y-y)*(b1.y-y);
+      if(d1<bd){bd=d1;best=i;bob=1;}
+      if(!p.placing){
+        const b2=bob2Pos(p);
+        const d2=(b2.x-x)*(b2.x-x)+(b2.y-y)*(b2.y-y);
+        if(d2<bd){bd=d2;best=i;bob=2;}
+      }
+    });
+  }
+  return {i:best,bob:bob};
+}
+function nearestPivot(x,y,r){r/=viewScale;let best=-1,bd=r*r;const arr=mode==='single'?pendulums:dps;arr.forEach((p,i)=>{const d=(p.px-x)*(p.px-x)+(p.py-y)*(p.py-y);if(d<bd){bd=d;best=i;}});return best;}
+function removeDouble(i){ // splice with placingIdx bookkeeping
+  dps.splice(i,1);
+  if(placingIdx===i)placingIdx=-1;
+  else if(placingIdx>i)placingIdx--;
+  hoverIdx=-1;
+}
+// second-leg placement: the click position sets L2 (distance) and θ2 (angle) relative to bob 1
+function completePlacement(i,wx,wy){
+  const p=dps[i];
+  if(!p||!p.placing)return;
+  const b1=bob1Pos(p);
+  const dx=wx-b1.x,dy=wy-b1.y;
+  p.L2=Math.max(MIN_L,Math.hypot(dx,dy)/PX_PER_M);
+  p.th2=Math.atan2(dx,dy);
+  p.w2=0;p.trail.length=0;
+  p.placing=false;
+  if(placingIdx===i)placingIdx=-1;
+}
+function emptySpaceAdd(wx,wy){
+  if(mode==='single'){
+    addPendulum(wx,wy,MIN_L,Math.PI/3);
+    dragState={kind:'bob',i:pendulums.length-1,bob:0,shift:true};
+    pendulums[pendulums.length-1].omega=0;
+  }else{
+    // a click while one is awaiting placement finishes it, then starts the next
+    if(placingIdx>=0)completePlacement(placingIdx,wx,wy);
+    addDP(wx,wy);
+    dragState={kind:'bob',i:dps.length-1,bob:1,shift:true};
+  }
+  syncGrab();
+}
 
 canvas.addEventListener('pointerdown',e=>{
   if(e.button===2)return; // right button handled by contextmenu
@@ -161,26 +309,28 @@ canvas.addEventListener('pointerdown',e=>{
     return;
   }
   const hitR=e.pointerType==='touch'?30:18;
-  const bi=nearestBob(w.x,w.y,hitR);
-  const pi=bi<0?nearestPivot(w.x,w.y,hitR-2):-1;
-  if(bi>=0){
+  const hit=nearestBob(w.x,w.y,hitR);
+  const pi=hit.i<0?nearestPivot(w.x,w.y,hitR-2):-1;
+  if(hit.i>=0){
     if(e.pointerType==='touch'){ // double-tap a bob to remove it (touch equivalent of right-click)
+      const key=mode+':'+hit.i+(mode==='double'?':'+hit.bob:'');
       const now=performance.now();
-      if(lastTap.i===bi&&now-lastTap.t<400){pendulums.splice(bi,1);hoverIdx=-1;lastTap={i:-1,t:0};activePointers.delete(e.pointerId);return;}
-      lastTap={i:bi,t:now};
+      if(lastTap.key===key&&now-lastTap.t<400){
+        if(mode==='single'){pendulums.splice(hit.i,1);hoverIdx=-1;}
+        else removeDouble(hit.i);
+        lastTap={key:'',t:0};activePointers.delete(e.pointerId);return;
+      }
+      lastTap={key:key,t:now};
     }
-    dragState={kind:'bob',i:bi,shift:e.shiftKey};pendulums[bi].omega=0;syncGrab();
+    dragState={kind:'bob',i:hit.i,bob:hit.bob,shift:e.shiftKey};
+    if(mode==='single')pendulums[hit.i].omega=0;
+    else{dps[hit.i].w1=0;dps[hit.i].w2=0;}
+    syncGrab();
   }
   else if(pi>=0){dragState={kind:'pivot',i:pi};syncGrab();}
   else{
     if(e.pointerType==='touch'){pendingTapAdd={sx:e.clientX,sy:e.clientY,wx:w.x,wy:w.y};}
-    else{
-      // empty space: add a pendulum hanging at 60°; creation drag always adjusts length (like Shift)
-      addPendulum(w.x,w.y,MIN_L,Math.PI/3);
-      dragState={kind:'bob',i:pendulums.length-1,shift:true};
-      pendulums[pendulums.length-1].omega=0;
-      syncGrab();
-    }
+    else{emptySpaceAdd(w.x,w.y);} // creation drag always adjusts rod 1 length (like Shift)
   }
 });
 canvas.addEventListener('pointermove',e=>{
@@ -204,35 +354,69 @@ canvas.addEventListener('pointermove',e=>{
       viewOY=dragState.oy+(e.clientY-dragState.sy);
       return;
     }
-    const p=pendulums[dragState.i];
+    if(mode==='single'){
+      const p=pendulums[dragState.i];
+      if(!p){dragState=null;return;}
+      if(dragState.kind==='bob'){
+        const dx=w.x-p.px,dy=w.y-p.py;
+        p.theta=Math.atan2(dx,dy);
+        p.omega=0;p.prevTheta=p.theta;p.crossT=0;p.measT=0;
+        if(dragState.shift||e.shiftKey){
+          const d=Math.hypot(dx,dy)/PX_PER_M;
+          p.L=Math.max(MIN_L,d); // no max length
+        }
+        p.trail.length=0;
+      }else{
+        p.px=w.x;p.py=w.y;p.trail.length=0;
+      }
+      return;
+    }
+    const p=dps[dragState.i];
     if(!p){dragState=null;return;}
     if(dragState.kind==='bob'){
-      const dx=w.x-p.px,dy=w.y-p.py;
-      p.theta=Math.atan2(dx,dy);
-      p.omega=0;p.prevTheta=p.theta;p.crossT=0;p.measT=0;
-      if(dragState.shift||e.shiftKey){
-        const d=Math.hypot(dx,dy)/PX_PER_M;
-        p.L=Math.max(MIN_L,d); // no max length
+      if(dragState.bob===1){
+        const dx=w.x-p.px,dy=w.y-p.py;
+        p.th1=Math.atan2(dx,dy);
+        if(dragState.shift||e.shiftKey){
+          const d=Math.hypot(dx,dy)/PX_PER_M;
+          p.L1=Math.max(MIN_L,d); // no max length
+        }
+      }else{
+        const b1=bob1Pos(p);
+        const dx=w.x-b1.x,dy=w.y-b1.y;
+        p.th2=Math.atan2(dx,dy);
+        if(dragState.shift||e.shiftKey){
+          const d=Math.hypot(dx,dy)/PX_PER_M;
+          p.L2=Math.max(MIN_L,d);
+        }
       }
-      p.trail.length=0;
+      p.w1=0;p.w2=0;p.trail.length=0;
     }else{
       p.px=w.x;p.py=w.y;p.trail.length=0;
     }
     return;
   }
-  const bi=nearestBob(w.x,w.y,18);
-  hoverIdx=bi;
-  if(bi>=0){
-    const p=pendulums[bi];
-    const deg=(((p.theta*180/Math.PI)%360+360)%360);
-    statusEl.textContent='Pendulum '+(bi+1)+'/'+pendulums.length+' — L '+p.L.toFixed(2)+' m · θ '+deg.toFixed(1)+'° · ω '+p.omega.toFixed(2)+' rad/s · T small-angle '+(2*Math.PI*Math.sqrt(p.L/g)).toFixed(2)+' s'+(p.measT?' · T measured '+p.measT.toFixed(2)+' s':'')+'  •  '+HINT;
+  const hit=nearestBob(w.x,w.y,18);
+  hoverIdx=hit.i;
+  if(hit.i>=0){
+    if(mode==='single'){
+      const p=pendulums[hit.i];
+      const deg=(((p.theta*180/Math.PI)%360+360)%360);
+      statusEl.textContent='Pendulum '+(hit.i+1)+'/'+pendulums.length+' — L '+p.L.toFixed(2)+' m · θ '+deg.toFixed(1)+'° · ω '+p.omega.toFixed(2)+' rad/s · T small-angle '+(2*Math.PI*Math.sqrt(p.L/g)).toFixed(2)+' s'+(p.measT?' · T measured '+p.measT.toFixed(2)+' s':'')+'  •  '+currentHint();
+    }else{
+      const p=dps[hit.i];
+      const d1=(((p.th1*180/Math.PI)%360+360)%360);
+      const d2=(((p.th2*180/Math.PI)%360+360)%360);
+      const placeNote=p.placing?' — awaiting second leg: click to place it':'';
+      statusEl.textContent='Double pendulum '+(hit.i+1)+'/'+dps.length+' — L1 '+p.L1.toFixed(2)+' · L2 '+(p.placing?'—':p.L2.toFixed(2))+' m · θ1 '+d1.toFixed(1)+'° · θ2 '+d2.toFixed(1)+'° · ω1 '+p.w1.toFixed(2)+' · ω2 '+p.w2.toFixed(2)+' rad/s · E '+dpEnergy(p).toFixed(2)+' J'+placeNote+'  •  '+currentHint();
+    }
   }else{
     updateZoomStatus();
   }
 });
 function syncGrab(){canvas.classList.toggle('grabbing',!!dragState||!!gesture);}
 function endDrag(){dragState=null;}
-function releasePointer(e){activePointers.delete(e.pointerId);if(activePointers.size<2)gesture=null;if(pendingTapAdd&&!gesture){addPendulum(pendingTapAdd.wx,pendingTapAdd.wy,MIN_L,Math.PI/3);pendingTapAdd=null;}endDrag();syncGrab();}
+function releasePointer(e){activePointers.delete(e.pointerId);if(activePointers.size<2)gesture=null;if(pendingTapAdd&&!gesture){const wx=pendingTapAdd.wx,wy=pendingTapAdd.wy;pendingTapAdd=null;emptySpaceAdd(wx,wy);}endDrag();syncGrab();}
 canvas.addEventListener('pointerup',releasePointer);
 canvas.addEventListener('pointercancel',e=>{activePointers.delete(e.pointerId);if(activePointers.size<2)gesture=null;pendingTapAdd=null;endDrag();syncGrab();});
 window.addEventListener('blur',()=>{activePointers.clear();gesture=null;pendingTapAdd=null;endDrag();syncGrab();});
@@ -241,8 +425,11 @@ canvas.addEventListener('mousedown',e=>{if(e.button===1)e.preventDefault();}); /
 canvas.addEventListener('contextmenu',e=>{
   e.preventDefault();
   const w=toWorld(e.clientX,e.clientY);
-  const bi=nearestBob(w.x,w.y,20);
-  if(bi>=0){pendulums.splice(bi,1);hoverIdx=-1;}
+  const hit=nearestBob(w.x,w.y,20);
+  if(hit.i>=0){
+    if(mode==='single'){pendulums.splice(hit.i,1);hoverIdx=-1;}
+    else removeDouble(hit.i);
+  }
 });
 
 canvas.addEventListener('wheel',e=>{
@@ -260,6 +447,8 @@ function resetView(){viewScale=1;viewOX=0;viewOY=0;updateZoomStatus();}
 window.addEventListener('keydown',e=>{
   if(e.target&&(e.target.tagName==='TEXTAREA'||(e.target.tagName==='INPUT'&&e.target.type!=='range')))return; // range sliders keep arrow-key tuning but don't swallow shortcuts
   if(e.key===' '){e.preventDefault();setRunning(!running);}
+  else if(e.key==='Escape'){if(mode==='double'&&placingIdx>=0){removeDouble(placingIdx);updateZoomStatus();}}
+  else if(e.key==='m'||e.key==='M'){setMode(mode==='single'?'double':'single');}
   else if(e.key==='r'||e.key==='R'){resetView();}
   else if(e.key==='d'||e.key==='D'){demo();}
   else if(e.key==='c'||e.key==='C'){clearBtn.click();}
@@ -275,10 +464,11 @@ function drawGroundSymbol(x,y,VS){
   }
 }
 function sampleTrails(now){
-  for(const p of pendulums){
+  const arr=mode==='single'?pendulums:dps;
+  for(const p of arr){
     const pts=p.trail;
     while(pts.length&&now-pts[0].t>TRACE_MS)pts.shift();
-    const b=bobPos(p);
+    const b=mode==='single'?singleBobPos(p):bob2Pos(p);
     if(!pts.length)pts.push({x:b.x,y:b.y,t:now});
     else{
       const last=pts[pts.length-1];
@@ -291,7 +481,8 @@ function sampleTrails(now){
 }
 function drawTrails(now,VS){
   ctx.lineCap='round';ctx.lineJoin='round';
-  for(const p of pendulums){
+  const arr=mode==='single'?pendulums:dps;
+  for(const p of arr){
     const pts=p.trail;
     for(let k=1;k<pts.length;k++){
       const a=pts[k-1],b=pts[k];
@@ -325,27 +516,69 @@ function frame(now){
   sampleTrails(now);
   drawTrails(now,VS);
 
-  // pendulums
-  pendulums.forEach((p,i)=>{
-    const b=bobPos(p);
-    const hot=(i===hoverIdx)||(dragState&&dragState.i===i);
-    // rod
-    ctx.strokeStyle=hot?'#e8a33d':'#4a7dbf';
-    ctx.lineWidth=(hot?5:3.5)*VS;ctx.lineCap='round';
-    ctx.beginPath();ctx.moveTo(p.px,p.py);ctx.lineTo(b.x,b.y);ctx.stroke();
-    // pivot with ground symbol
-    drawGroundSymbol(p.px,p.py,VS);
-    // bob
-    ctx.fillStyle=hot?'#e8a33d':'#cfe0f4';
-    ctx.beginPath();ctx.arc(b.x,b.y,9*VS,0,Math.PI*2);ctx.fill();
-    ctx.strokeStyle='rgba(20,23,28,.6)';ctx.lineWidth=1.5*VS;ctx.stroke();
-    // label: angle + period
-    const deg=(((p.theta*180/Math.PI)%360+360)%360);
-    ctx.fillStyle=hot?'#e8a33d':'#6d829e';
-    ctx.font=(11*VS)+'px system-ui,sans-serif';ctx.textAlign='center';
-    const T=p.measT?p.measT.toFixed(2)+' s':(2*Math.PI*Math.sqrt(p.L/g)).toFixed(2)+' s';
-    ctx.fillText('θ '+deg.toFixed(0)+'° · T '+T,b.x,b.y+24*VS);
-  });
+  if(mode==='single'){
+    pendulums.forEach((p,i)=>{
+      const b=singleBobPos(p);
+      const hot=(i===hoverIdx)||(dragState&&dragState.i===i);
+      // rod
+      ctx.strokeStyle=hot?'#e8a33d':'#4a7dbf';
+      ctx.lineWidth=(hot?5:3.5)*VS;ctx.lineCap='round';
+      ctx.beginPath();ctx.moveTo(p.px,p.py);ctx.lineTo(b.x,b.y);ctx.stroke();
+      // pivot with ground symbol
+      drawGroundSymbol(p.px,p.py,VS);
+      // bob
+      ctx.fillStyle=hot?'#e8a33d':'#cfe0f4';
+      ctx.beginPath();ctx.arc(b.x,b.y,9*VS,0,Math.PI*2);ctx.fill();
+      ctx.strokeStyle='rgba(20,23,28,.6)';ctx.lineWidth=1.5*VS;ctx.stroke();
+      // label: angle + period
+      const deg=(((p.theta*180/Math.PI)%360+360)%360);
+      ctx.fillStyle=hot?'#e8a33d':'#6d829e';
+      ctx.font=(11*VS)+'px system-ui,sans-serif';ctx.textAlign='center';
+      const T=p.measT?p.measT.toFixed(2)+' s':(2*Math.PI*Math.sqrt(p.L/g)).toFixed(2)+' s';
+      ctx.fillText('θ '+deg.toFixed(0)+'° · T '+T,b.x,b.y+24*VS);
+    });
+  }else{
+    dps.forEach((p,i)=>{
+      const b1=bob1Pos(p);
+      const hot=(i===hoverIdx)||(dragState&&dragState.i===i);
+      // rods
+      ctx.strokeStyle=hot?'#e8a33d':'#4a7dbf';
+      ctx.lineWidth=(hot?5:3.5)*VS;ctx.lineCap='round';
+      ctx.beginPath();ctx.moveTo(p.px,p.py);ctx.lineTo(b1.x,b1.y);ctx.stroke();
+      if(!p.placing){
+        const b2=bob2Pos(p);
+        ctx.beginPath();ctx.moveTo(b1.x,b1.y);ctx.lineTo(b2.x,b2.y);ctx.stroke();
+      }
+      // pivot with ground symbol
+      drawGroundSymbol(p.px,p.py,VS);
+      // inner bob
+      ctx.fillStyle=hot?'#e8a33d':'#9fb6d4';
+      ctx.beginPath();ctx.arc(b1.x,b1.y,7*VS,0,Math.PI*2);ctx.fill();
+      ctx.strokeStyle='rgba(20,23,28,.6)';ctx.lineWidth=1.5*VS;ctx.stroke();
+      if(p.placing){
+        // ghost marker: the second leg is waiting for a click
+        ctx.save();
+        ctx.setLineDash([4*VS,4*VS]);
+        ctx.strokeStyle='#e8a33d';ctx.lineWidth=1.5*VS;
+        ctx.beginPath();ctx.arc(b1.x,b1.y,14*VS,0,Math.PI*2);ctx.stroke();
+        ctx.restore();
+        ctx.fillStyle='#e8a33d';ctx.font=(11*VS)+'px system-ui,sans-serif';ctx.textAlign='center';
+        ctx.fillText('click to place leg 2',b1.x,b1.y-20*VS);
+      }else{
+        const b2=bob2Pos(p);
+        // outer bob
+        ctx.fillStyle=hot?'#e8a33d':'#cfe0f4';
+        ctx.beginPath();ctx.arc(b2.x,b2.y,9*VS,0,Math.PI*2);ctx.fill();
+        ctx.strokeStyle='rgba(20,23,28,.6)';ctx.lineWidth=1.5*VS;ctx.stroke();
+        // label: angles
+        const d1=(((p.th1*180/Math.PI)%360+360)%360);
+        const d2=(((p.th2*180/Math.PI)%360+360)%360);
+        ctx.fillStyle=hot?'#e8a33d':'#6d829e';
+        ctx.font=(11*VS)+'px system-ui,sans-serif';ctx.textAlign='center';
+        ctx.fillText('θ1 '+d1.toFixed(0)+'° · θ2 '+d2.toFixed(0)+'°',b2.x,b2.y+24*VS);
+      }
+    });
+  }
 
   // screen-space overlays
   ctx.setTransform(DPR,0,0,DPR,0,0);
@@ -355,9 +588,12 @@ function frame(now){
     ctx.fillStyle='rgba(232,163,61,.95)';ctx.font='600 13px system-ui,sans-serif';
     ctx.fillText('PAUSED — press Space or Resume to continue',W/2,th+22);
   }
-  if(!pendulums.length){
+  const empty=mode==='single'?pendulums:dps;
+  if(!empty.length){
     ctx.fillStyle='#6d829e';ctx.font='14px system-ui,sans-serif';
-    ctx.fillText('No pendulums — click or tap anywhere to add one, or press D for the demo',W/2,H/2);
+    ctx.fillText(mode==='single'
+      ?'No pendulums — click or tap anywhere to add one, or press D for the demo'
+      :'No double pendulums — click or tap anywhere to add one, or press D for the demo',W/2,H/2);
   }
 
   requestAnimationFrame(frame);
@@ -365,7 +601,7 @@ function frame(now){
 requestAnimationFrame(frame);
 
 // test hook (harmless in production)
-window.__sim={get pendulums(){return pendulums;},get running(){return running;},get viewScale(){return viewScale;},get viewOX(){return viewOX;},get viewOY(){return viewOY;},get dragState(){return dragState;},get hoverIdx(){return hoverIdx;}};
+window.__sim={get mode(){return mode;},get pendulums(){return pendulums;},get dps(){return dps;},get placingIdx(){return placingIdx;},get running(){return running;},get viewScale(){return viewScale;},get viewOX(){return viewOX;},get viewOY(){return viewOY;},get dragState(){return dragState;},get hoverIdx(){return hoverIdx;},energy:i=>dpEnergy(dps[i])};
 </script>
 </body>
 </html>
