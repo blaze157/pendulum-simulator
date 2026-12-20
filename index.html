@@ -71,7 +71,7 @@ let pendingTapAdd=null;          // touch tap-on-empty adds on release
 const TRACE_MS=2500;
 const HINTS={
   single:'Drag a bob to set its angle (Shift+drag changes its length) · click or tap empty space to add one · drag a pivot to move it · middle-drag or two-finger drag pans · scroll or pinch zooms · right-click, or double-tap on touch, removes one · M switches to double · R or Reset restores the view · Space pauses · C clears · D loads the demo',
-  double:'Drag the inner bob to aim rod 1 (Shift+drag sets its length) · click empty space to place the second bob — each click completes the previous pendulum and starts the next · Esc cancels a pending one · drag the outer bob to aim rod 2 (Shift+drag sets its length) · right-click, or double-tap on touch, removes one · M switches back to single · R or Reset restores the view · Space pauses · C clears · D loads the demo'
+  double:'Drag the inner bob to aim rod 1 (Shift+drag sets its length) · click empty space to start one, click again to place its second bob · Esc cancels a pending one · drag the outer bob to aim rod 2 (Shift+drag sets its length) · right-click, or double-tap on touch, removes one · M switches back to single · R or Reset restores the view · Space pauses · C clears · D loads the demo'
 };
 function currentHint(){return HINTS[mode];}
 function updateZoomStatus(){statusEl.textContent=currentHint()+(viewScale!==1?'  ·  zoom '+Math.round(viewScale*100)+'%':'');}
@@ -282,8 +282,8 @@ function emptySpaceAdd(wx,wy){
     dragState={kind:'bob',i:pendulums.length-1,bob:0,shift:true};
     pendulums[pendulums.length-1].omega=0;
   }else{
-    // a click while one is awaiting placement finishes it, then starts the next
-    if(placingIdx>=0)completePlacement(placingIdx,wx,wy);
+    // a click while one is awaiting placement finishes it; no new pendulum is started
+    if(placingIdx>=0){completePlacement(placingIdx,wx,wy);syncGrab();return;}
     addDP(wx,wy);
     dragState={kind:'bob',i:dps.length-1,bob:1,shift:true};
   }
